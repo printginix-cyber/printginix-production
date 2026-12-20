@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-const dir=dirname(fileURLToPath(import.meta.url)),temp=mkdtempSync(join(tmpdir(),'printginix-test-'));
+const dir=dirname(fileURLToPath(import.meta.url));
+if(!process.env.TEST_DATABASE_URL)throw Error('Set TEST_DATABASE_URL to a fresh, disposable PostgreSQL database. Never use production.');
+const {default:pg}=await import('pg');
+const verification=new pg.Client({connectionString:process.env.TEST_DATABASE_URL});
+await verification.connect();
+try{assert.equal((await verification.query("SELECT to_regclass('jobs') AS jobs, to_regclass('issued_order_codes') AS codes")).rows[0].jobs,null,'Database must be empty');assert.equal((await verification.query("SELECT to_regclass('issued_order_codes') AS codes")).rows[0].codes,null,'Database must be empty');}finally{await verification.end()}
 const port=18765,origin='http://localhost:'+port;
 const creds='Basic '+Buffer.from('owner:test-password-long-enough').toString('base64');
-const child=spawn(process.execPath,[join(dir,'server.mjs')],{env:{...process.env,PORT:String(port),HOST:'127.0.0.1',PUBLIC_ORIGIN:origin,PG_DB_PATH:join(temp,'test.sqlite'),PG_STAFF_ACCOUNTS:JSON.stringify({'owner':'test-password-long-enough'})},stdio:['ignore','pipe','pipe']});
+const child=spawn(process.execPath,[join(dir,'server.mjs')],{env:{...process.env,PORT:String(port),HOST:'127.0.0.1',PUBLIC_ORIGIN:origin,DATABASE_URL:process.env.TEST_DATABASE_URL,PG_STAFF_ACCOUNTS:JSON.stringify({'owner':'test-password-long-enough'})},stdio:['ignore','pipe','pipe']});
 try{
  await new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(Error('Startup timeout')),5000);child.stdout.on('data',data=>{if(data.toString().includes('Printginix running')){clearTimeout(timer);resolve()}});child.on('error',reject);child.on('exit',()=>reject(Error('Server exited')));child.stderr.on('data',data=>process.stderr.write(data))});
  const url='http://127.0.0.1:'+port;
@@ -26,16 +29,20 @@ try{
  assert.equal(saved.number,saved.trackingCode);
  const tracking=async code=>req('/api/track',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code})});
  const result=await (await tracking(saved.trackingCode.toLowerCase())).json();
- assert.deepEqual(Object.keys(result).sort(),['due','outstanding','status','updated']);
- assert.equal(result.status,'New order');
- assert.equal(result.outstanding,699);
+ assert.deepEqual(result,{status:'New order'});
  const altered=await save({...saved,status:'Ready for collection',trackingCode:'12345'});
  assert.equal(altered.trackingCode,saved.trackingCode);
- assert.equal((await (await tracking(saved.trackingCode)).json()).status,'Ready for collection');
- await save({...altered,paid:750.25});
- assert.equal((await (await tracking(saved.trackingCode)).json()).outstanding,248.75);
- await save({...altered,paid:999});
- assert.equal((await (await tracking(saved.trackingCode)).json()).outstanding,0);
+ const staffJob=async()=>((await (await req('/api/jobs',{headers:{Authorization:creds}})).json()).find(item=>item.id===job.id));
+ for(const paid of [300,750.25,999]){
+   await save({...altered,paid});
+   assert.deepEqual(await (await tracking(saved.trackingCode)).json(),{status:'Ready for collection'});
+   const current=await staffJob();
+   assert.equal(current.total,999);
+   assert.equal(current.paid,paid);
+ }
+ const publicPage=await (await req('/track')).text();
+ assert.doesNotMatch(publicPage,/Outstanding amount|Paid in full|Expected completion|Last updated|data\.(?:outstanding|paid|total|due|updated)/i);
+ assert.match(publicPage,/This page shows your order status only/);
 
  assert.equal((await tracking('PG-261218-ABCD')).status,404);
  const second=await save({...job,id:'demo-2',number:'PG-261218-ABC1'});
@@ -49,5 +56,5 @@ try{
  assert.equal((await tracking('00000')).status,404);
  assert.equal((await tracking('00000')).status,404);
  assert.equal((await tracking('00000')).status,429);
- console.log('PASS: private staff access, mutation protection, unique tracking codes, customer-safe fields, live status change, deletion.');
-}finally{child.kill();await new Promise(resolve=>child.on('exit',resolve));rmSync(temp,{recursive:true,force:true})}
+ console.log('PASS: private staff access, mutation protection, unique tracking codes, status-only public tracking, private payments, live status change, deletion.');
+}finally{child.kill();await new Promise(resolve=>child.on('exit',resolve));}

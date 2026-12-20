@@ -1,9 +1,8 @@
 import { createServer } from "node:http";
-import { readFileSync, mkdirSync } from "node:fs";
-import { resolve, dirname } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { readFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { createHash, timingSafeEqual } from "node:crypto";
-import { initializeOrderCodes, issueOrderCode } from "./order-code.mjs";
+import { db, initialize, transaction, issueOrderCode } from "./database.mjs";
 import { fileURLToPath } from "node:url";
 
 const dir=dirname(fileURLToPath(import.meta.url));
@@ -15,11 +14,7 @@ if(origin.protocol!=="https:"&&HOST!=="127.0.0.1"&&HOST!=="localhost")throw Erro
 let accounts;
 try{accounts=JSON.parse(process.env.PG_STAFF_ACCOUNTS||"{}")}catch{throw Error("PG_STAFF_ACCOUNTS must be a JSON object.")}
 if(!accounts||typeof accounts!=="object"||Array.isArray(accounts)||Object.keys(accounts).length===0||Object.entries(accounts).some(([name,password])=>!name||name.includes(":")||typeof password!=="string"||password.length<16))throw Error("Set PG_STAFF_ACCOUNTS to an object of staff login names and passwords of at least 16 characters.");
-const dbPath=resolve(process.env.PG_DB_PATH||dir+"/data/production.sqlite");
-mkdirSync(dirname(dbPath),{recursive:true,mode:0o700});
-const db=new DatabaseSync(dbPath);
-db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, number TEXT UNIQUE NOT NULL, code TEXT UNIQUE NOT NULL, data TEXT NOT NULL, updated TEXT NOT NULL)");
-initializeOrderCodes(db);
+await initialize();
 const staffPage=readFileSync(dir+"/staff.html","utf8");
 const trackPage=readFileSync(dir+"/track.html","utf8");
 const allowedStatuses=new Set(["New order","Designing","Awaiting approval","Printing","Finishing","Ready for collection","Collected","On hold"]);
@@ -69,16 +64,19 @@ function checkedJob(input){
  if(job.paid>job.total||!Number.isInteger(job.quantity)||job.quantity<1||typeof input.artwork!=="boolean")throw Object.assign(Error("Check quantity, artwork and payment amounts"),{status:400});
  job.artwork=input.artwork;return job;
 }
-function save(job){
- const existing=db.prepare("SELECT code,number FROM jobs WHERE id=?").get(job.id);
- if(existing&&job.number!==existing.number)throw Object.assign(Error("Cannot change a saved job number"),{status:400});
- const code=existing?.code||issueOrderCode(db);
- job.number=existing?.number||code;
- const updated=new Date().toISOString();
- const full={...job,trackingCode:code};
- try{db.prepare("INSERT INTO jobs(id,number,code,data,updated) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data,updated=excluded.updated").run(job.id,job.number,code,JSON.stringify(full),updated)}
- catch(error){if(String(error.message).includes("UNIQUE"))throw Object.assign(Error("Job number already exists; reload and retry"),{status:409});throw error}
- return full;
+async function save(job){
+ return transaction(async client=>{
+  // Serialize saves/deletes/imports across service instances, including first saves.
+  await client.query("SELECT pg_advisory_xact_lock(913562001)");
+  const existing=(await client.query("SELECT code,number FROM jobs WHERE id=$1",[job.id])).rows[0];
+  if(existing&&job.number!==existing.number)throw Object.assign(Error("Cannot change a saved job number"),{status:400});
+  const code=existing?.code||await issueOrderCode(client);
+  job.number=existing?.number||code;
+  const updated=new Date().toISOString(),full={...job,trackingCode:code};
+  try{await client.query("INSERT INTO jobs(id,number,code,data,updated) VALUES($1,$2,$3,$4,$5) ON CONFLICT(id) DO UPDATE SET data=excluded.data,updated=excluded.updated",[job.id,job.number,code,JSON.stringify(full),updated])}
+  catch(error){if(error.code==="23505")throw Object.assign(Error("Job number already exists; reload and retry"),{status:409});throw error}
+  return full;
+ });
 }
 const server=createServer(async(req,res)=>{
  try{
@@ -89,21 +87,19 @@ const server=createServer(async(req,res)=>{
     if(!rate(req,"track",8)||!rate(req,"track-global",80,true)){reply(res,429,{error:"Too many tracking requests. Please try again in a minute."});return}
     const input=await body(req);
     const code=typeof input?.code==="string"?input.code.replace(/[\s-]/g,"").toUpperCase():"";
-    const row=/^(?:[A-Z]\d{5}|\d{5}|\d{20})$/.test(code)?db.prepare("SELECT data,updated FROM jobs WHERE code=?").get(code):null;
+    // Select only the status from storage. Match known labels before returning it publicly.
+    const row=/^(?:[A-Z]\d{5}|\d{5}|\d{20})$/.test(code)?(await db.query("SELECT data::jsonb ->> 'status' AS status FROM jobs WHERE code=$1",[code])).rows[0]:null;
     if(!row){reply(res,404,{error:"Tracking code not found. Check your barcode number and try again."});return}
-    const job=JSON.parse(row.data);
-    // Strict public projection: never return internal job object or customer information.
-    const outstanding=Math.max(0,Math.round(job.total*100)-Math.round(job.paid*100))/100;
-    reply(res,200,{status:job.status,due:job.due||null,updated:row.updated,outstanding});return;
+    reply(res,200,{status:allowedStatuses.has(row.status)?row.status:"Status unavailable"});return;
   }
   if(url.pathname==="/staff"||url.pathname==="/api/jobs"){
     if(!requireStaff(req,res))return;
     if(url.pathname==="/staff"&&method==="GET"){reply(res,200,staffPage,"text/html; charset=utf-8");return}
-    if(url.pathname==="/api/jobs"&&method==="GET"){reply(res,200,db.prepare("SELECT data FROM jobs ORDER BY updated DESC").all().map(row=>JSON.parse(row.data)));return}
+    if(url.pathname==="/api/jobs"&&method==="GET"){reply(res,200,(await db.query("SELECT data FROM jobs ORDER BY updated DESC")).rows.map(row=>JSON.parse(row.data)));return}
     if(url.pathname==="/api/jobs"&&["POST","DELETE"].includes(method)){
       if(req.headers.origin!==origin.origin){reply(res,403,{error:"Request must come from the staff workspace."});return}
-      if(method==="POST"){reply(res,200,save(checkedJob(await body(req))));return}
-      db.prepare("DELETE FROM jobs WHERE id=?").run(url.searchParams.get("id")||"");reply(res,200,{ok:true});return;
+      if(method==="POST"){reply(res,200,await save(checkedJob(await body(req))));return}
+      await transaction(async client=>{await client.query("SELECT pg_advisory_xact_lock(913562001)");await client.query("DELETE FROM jobs WHERE id=$1",[url.searchParams.get("id")||""]);});reply(res,200,{ok:true});return;
     }
     reply(res,405,{error:"Method not allowed"});return;
   }
