@@ -1,0 +1,15 @@
+import assert from 'node:assert/strict';
+import {calculateJobPrice} from './pricing.mjs';
+const normal=calculateJobPrice({priority:'Normal',total:1000,paid:0});
+assert.equal(normal.total,1000);assert.equal(normal.urgentFee,0);
+const urgent=calculateJobPrice({...normal,priority:'Urgent'},normal);
+assert.equal(urgent.total,1300);assert.equal(urgent.urgentFee,300);assert.equal(urgent.baseTotal,1000);
+assert.equal(calculateJobPrice({...urgent,status:'Printing',paid:910},urgent).total,1300);
+assert.equal(calculateJobPrice({...urgent,priority:'Normal',paid:0},urgent).total,1000);
+assert.equal(calculateJobPrice({priority:'Urgent',total:130.05,paid:0}).total,169.07);
+const legacy={priority:'Urgent',total:500,paid:100};
+assert.equal(calculateJobPrice({...legacy,status:'Printing'},legacy).total,500);
+assert.equal(calculateJobPrice({...legacy,baseTotal:500},legacy).total,650);
+assert.throws(()=>calculateJobPrice({...urgent,priority:'Normal',paid:1200},urgent));
+assert.throws(()=>calculateJobPrice({priority:'Urgent',total:500,paid:700}));
+console.log('PASS: 30% surcharge, cent rounding, no double charging, old urgent totals preserved, priority changes, payment limits');

@@ -1,0 +1,18 @@
+import assert from 'node:assert/strict';
+import {validKey,keyHash,matchingKey,cleanPrices,customerInput,customerView} from './customer-gang.mjs';
+import {autoPack} from './gang-core.mjs';
+const key='a'.repeat(64);assert(validKey(key));assert(matchingKey(key,keyHash(key)));assert(!matchingKey('b'.repeat(64),keyHash(key)));assert(!validKey('short'));assert(!keyHash(key).includes(key));
+const prices=cleanPrices({printrunnersa:250,printginixezakeni:300});assert.deepEqual(cleanPrices({}),{printrunnersa:null,printginixezakeni:null,printrunnersa_uv:null,printginixezakeni_uv:null});assert.throws(()=>cleanPrices({printrunnersa:-1}));
+const png='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0uoAAAAASUVORK5CYII=';
+const sources=[{id:'logo',name:'Logo',w:10,h:10,qty:2,jobId:'hidden-job',image:png}];
+const sheet={id:'b'.repeat(36),name:'Customer sheet',rate:1,gap:.5,margin:.5,rotate:true,sources,placements:autoPack(sources,.5,.5,true)};
+let data=customerInput({sheet,action:'save',revision:0,branch:'printrunnersa',contactName:'',contactPhone:''},prices);
+assert.equal(data.sheet.rate,250);assert.equal(data.sheet.sources[0].jobId,'');assert.equal(data.price,250);
+assert.throws(()=>customerInput({sheet,action:'submit',revision:1,branch:'printrunnersa',contactName:'',contactPhone:''},prices),/name/);
+data=customerInput({sheet,action:'submit',revision:1,branch:'printginixezakeni',contactName:'Test customer',contactPhone:'0123456789'},prices);
+const row={data:JSON.stringify(data),status:'Submitted',revision:2,note:'Review',updated:'test'};
+const changed=cleanPrices({printginixezakeni:400});
+assert.equal(customerView(row,changed).price,300);assert.equal(customerView({...row,status:'Draft'},changed).price,400);assert.equal(customerView(row,changed).revision,2);
+assert(!('key_hash' in customerView({...row,key_hash:keyHash(key)},changed)));
+const uv=customerInput({sheet,action:'save',revision:0,branch:'printrunnersa',printType:'UV DTF',contactName:'',contactPhone:''},cleanPrices({printrunnersa:250,printrunnersa_uv:450}));assert.equal(uv.price,450);assert.equal(uv.printType,'UV DTF');
+console.log('PASS private token isolation, branch price enforcement, draft vs submitted price, submission contact validation, no staff job linkage');

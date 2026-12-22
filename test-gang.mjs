@@ -1,0 +1,15 @@
+import assert from 'node:assert/strict';
+import {autoPack,measure,priceBreakdown,setPngDpi,crc32} from './gang-core.mjs';
+import {checkedGang} from './gang-server.mjs';
+const png='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0uoAAAAASUVORK5CYII=';
+const sources=[{id:'a',name:'A',w:12,h:8,qty:4,jobId:'job-1',image:png},{id:'b',name:'B',w:10,h:6,qty:3,jobId:'job-2',image:png}];
+let p=autoPack(sources,.5,.5,true),m=measure(sources,p,.5,.5);
+assert(m.ok);assert.equal(m.copies,7);assert(m.length<=100);const pricing=priceBreakdown(sources,m,250);assert.equal(pricing.cents,25000);assert.equal(pricing.rows.reduce((n,r)=>n+r.cents,0),25000);
+const draft={id:'test',name:'Test sheet',gap:.5,margin:.5,rate:250,rotate:true,sources,placements:p};assert.equal(checkedGang(draft).sources.length,2);
+assert.throws(()=>autoPack([{id:'too-wide',name:'Oversize',w:31,h:30,qty:1}],.5,.5),/wider/);assert.throws(()=>autoPack([{id:'too-long',name:'Long',w:29,h:20,qty:10}],.5,.5,false),/100 cm/);
+assert.equal(measure(sources,p.map((x,i)=>i===1?{...x,x:p[0].x,y:p[0].y}:x),.5,.5).ok,false);
+assert.throws(()=>checkedGang({...draft,sources:[{...sources[0],image:'data:image/svg+xml;base64,AAAA'},sources[1]]}),/PNG/);
+assert.throws(()=>checkedGang({...draft,placements:p.slice(1)}),/Arrange every/);
+const data=setPngDpi(Buffer.from(png.split(',')[1],'base64'));const bytes=Buffer.from(data);assert.equal(bytes.toString('ascii',37,41),'pHYs');assert.equal(bytes.readUInt32BE(41),11811);assert.equal(bytes.readUInt32BE(45),11811);assert.equal(bytes[49],1);assert.equal(bytes.readUInt32BE(50),crc32(bytes.subarray(37,50)));
+assert.equal(Math.round(30*300/2.54),3543);assert.equal(Math.round(100*300/2.54),11811);
+console.log('PASS: 30 × 100 cm packing, rotation, job cost allocation, source validation, spacing, overflow, 300 DPI PNG metadata');
