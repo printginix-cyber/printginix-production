@@ -175,3 +175,137 @@ LIVE PRODUCTION & COLLECTION DISPLAY UPDATE
 - After deployment test one dummy order per branch: check independent displays,
   change status to Ready for collection, listen for the chime, check the collected
   order disappears, and confirm anonymous requests are denied. Delete test jobs.
+
+HEAD OFFICE & ALL BRANCHES UPDATE
+- Production branch now accepts Printginix Main / Head Office, PrintrunnerSA,
+  and PrintginixEzakeni. For each job, select the branch in the Production section.
+- The job list has All Branches, each individual branch, and Unassigned branch
+  filters. Dashboard counts, balances, customer list, job table and CSV export
+  follow the selected branch. New jobs opened within a specific branch use
+  that branch by default. Historical unassigned jobs are NOT auto-moved.
+- Staff screens also offer All Branches, with explicit branch labels including
+  unassigned active jobs. Customer collection displays remain branch-specific.
+- Head Office staff: /staff/displays?branch=main&mode=staff
+- Head Office collections: /staff/displays?branch=main&mode=collection
+- All Branches staff: /staff/displays?branch=all&mode=staff
+- Current app uses shared staff access; this update adds filtering, not separate
+  authorization. The accounting app's financial permissions are unchanged.
+- Existing PostgreSQL database, backups and environment variables are reused.
+  No schema migrations or new variables. Back up before uploading to GitHub.
+
+PRODUCTION DASHBOARD VISUAL REFRESH
+- New high-contrast blue dashboard with grouped tool shortcuts, accessible
+  branch selection buttons, larger key totals, more visible urgent orders,
+  mobile-friendly controls, and a cleaner order table.
+- Branch chips replace the duplicate branch dropdown. The existing filter,
+  branch-specific totals, new job branch defaults, CSV export and printing
+  remain available. Barcode searches follow the selected branch; select
+  All branches to search across the company.
+- No changes to the database, staff login, server routes or other business logic.
+  The browser preview was unavailable during packaging; test desktop and
+  mobile screens, job creation/printing and branch switching after deployment.
+
+SELF-SERVICE PRINTING ADD-ON (HCode upgrade)
+This package is an upgrade to the previous Modern Production Dashboard. It
+reuses the existing PostgreSQL database; new tables are created on server
+startup without altering existing tables. Back up and test before deploying.
+The new Dockerfile installs Poppler's pdfinfo to count PDF pages server-side.
+All original dashboard, job, tracking, artwork and branch display functions
+remain. Existing ordinary jobs continue normally. Self-service jobs are
+managed in their dedicated queue to preserve payment and print state.
+
+1. Deploy this full ZIP on the existing HCode project's GitHub repository,
+   using a test branch first, then the usual deployment workflow. Keep
+   DATABASE_URL, PUBLIC_ORIGIN and PG_STAFF_ACCOUNTS unchanged.
+2. Open /staff, then "Self-service printing & branch QR codes", or visit
+   https://printginix-production.hcode.site/staff/self-print.
+3. For EACH branch, configure per-printed-page prices for A4 black/colour
+   and A3 black/colour. A zero price disables that option. The app never
+   invents a default selling price.
+4. Print each branch's QR from its staff queue. It leads to:
+   https://printginix-production.hcode.site/print?branch=main
+   https://printginix-production.hcode.site/print?branch=printrunnersa
+   https://printginix-production.hcode.site/print?branch=printginixezakeni
+   The included QR SVGs target this exact HCode URL. If the domain changes,
+   regenerate QR codes. Customer tracking uses existing /track and code.
+5. Customer uploads one unlocked PDF (8 MB, 200 pages max). Settings: A4/A3,
+   B&W/colour, copies, simplex/duplex. Rate is per printed page, not sheet;
+   duplex reduces estimated paper sheets, not printed-page price.
+6. Customers pay at the counter or via your existing external payment
+   process. Staff manually verify full receipt/EFT/card reference in the
+   queue. No real Yoco payment is taken by this package. This action updates
+   the production job's paid balance and releases the print job.
+7. For manual printing, reserve the job in the queue, download the PDF and
+   print with the selected settings. Confirm physical output by clicking
+   Mark printed; then mark Collected. For failed/uncertain jobs inspect the
+   physical printer before requeueing. Do not reprint blindly.
+8. Queue shows branch orders, PDFs are private, existing staff credentials
+   grant access (same permissions as existing production dashboard).
+   Branch filtering does not constitute separate staff access authorization.
+   New order sound is available after user enables sound. CSV report lists
+   orders, prices and references. Record the verified payment in Accounting
+   or POS separately; there is no direct cross-app accounting sync or
+   automatic WhatsApp API integration in this package. WhatsApp shares
+   from the pre-existing production system remain available.
+
+AUTOMATIC WINDOWS PRINTING (OPTIONAL)
+Install a current SumatraPDF and the actual printer drivers from your
+trusted vendor. Create an independent high-entropy token for each print
+branch (at least 32 characters). Put them into a SECRET environment variable
+PG_PRINT_AGENT_TOKENS in HCode, as JSON mapping each configured branch ID to
+its own private token. Never put real tokens in Git or ZIPs.
+Example shape only: {"main":"REPLACE_WITH_A_UNIQUE_LONG_RANDOM_SECRET"}
+Restart/redeploy. On the authorised Windows PC run PowerShell with:
+  .\Printginix-Printer-Connector.ps1 -Branch main -Paper A4 -Printer "YOUR INSTALLED PRINTER NAME" -SumatraPath "C:\Program Files\SumatraPDF\SumatraPDF.exe"
+Enter the token at the private prompt. Run one instance for each branch/paper
+size/printer combination required. Use an A3-capable printer for A3.
+Use the official current SumatraPDF version supporting command-line
+printing settings; see https://www.sumatrapdfreader.org/docs/Command-line-arguments.
+The connector polls only its configured branch, atomically claims a fully
+paid queued job, downloads its PDF, and uses the driver to spool it. It
+removes temporary files and reports acceptance/failure. A spool acceptance
+does NOT guarantee pages physically printed; staff confirm output before
+marking ready for collection. If a connection fails after sending, the job
+stays claimed/failed until reviewed. It never auto-retries uncertain jobs.
+Test printer name, colour/B&W, duplex, copies, paper trays and paper size with
+a single paid dummy order first. Actual printing and Windows connector
+have not been validated on your hardware. The Windows print connector is
+not installed by uploading the ZIP.
+
+FILE RETENTION
+PG_PRINT_RETENTION_DAYS optionally sets 1-90 days (default 7). Periodic
+cleanup deletes document bytes for completed/collected prints and expires
+unpaid abandoned uploads, retaining job/price audit records. Paid unresolved
+jobs retain files until printing is resolved. Existing PostgreSQL backups
+may retain copies according to their own retention schedule. Restrict staff
+access, use HTTPS, and protect backups. Files are limited to 8 MB/order and
+256 MB of stored self-service document bytes across all branches.
+
+COLOUR COVERAGE PRICING (SELF-SERVICE)
+- Staff /staff/self-print: configure A4 and A3 black & white and five digital
+  colour-area price levels for each branch. Rates are ZAR per printed page.
+  Zero disables a level; orders requiring disabled levels must use staff service.
+  Older flat colour rates carry over to all five levels until edited. The
+  previous black-and-white rates are unchanged. Set each branch's actual rates.
+- Auto colour coverage renders each PDF page to a bounded RGB preview and
+  estimates the chromatic area (RGB channel spread >= 12, sampled at a 384px
+  long edge). Neutral and blank pages are charged at black & white rates.
+  Bands are >0–10%, >10–25%, >25–50%, >50–75%, >75–100%. Colour estimates
+  are rounded up to 0.01 percentage points, and are not toner/ink usage,
+  CMYK coverage, paper coverage including margins, or printer click counts.
+  Very small or near-neutral coloured details may be missed. Different printer
+  colour management can yield different output. Explicit BW prints use the
+  BW price for every page. Mixed documents print in colour mode as a single
+  job; whether neutral pages count as mono clicks is printer-driver dependent.
+- The server calculates each page's price before payment, multiplies by copies,
+  and stores the immutable coverage/rate breakdown in the order. The staff
+  queue and CSV show the breakdown. Older orders are not repriced.
+- Optional manager adjustment before payment: set PG_PRINT_MANAGER_KEY to
+  a unique secret of at least 24 characters in HCode environment variables.
+  Staff can request a manager-authorized override with reason; all changes
+  are appended to the order and shown in export. Keep this key private and
+  use HTTPS. Without it, overrides are disabled. Shared existing staff access
+  still controls branch pricing settings; no new branch authorization is added.
+- Temporary raster files are removed after analysis. Existing 7-day document
+  retention, payment gate, QR links, branch queue and connector remain intact.
+  The server limits concurrent PDF analyses to two; busy requests may retry.

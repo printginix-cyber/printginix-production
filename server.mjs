@@ -8,6 +8,7 @@ import { checkedGang } from "./gang-server.mjs";
 import { checkedPlacement, blankPlacement, placementPrice } from "./placement.mjs";
 import { calculateJobPrice } from "./pricing.mjs";
 import { db, initialize, transaction, issueOrderCode } from "./database.mjs";
+import { initializePrint, createSelfPrintHandler } from "./self-print.mjs";
 import { fileURLToPath } from "node:url";
 
 const dir=dirname(fileURLToPath(import.meta.url));
@@ -20,6 +21,7 @@ let accounts;
 try{accounts=JSON.parse(process.env.PG_STAFF_ACCOUNTS||"{}")}catch{throw Error("PG_STAFF_ACCOUNTS must be a JSON object.")}
 if(!accounts||typeof accounts!=="object"||Array.isArray(accounts)||Object.keys(accounts).length===0||Object.entries(accounts).some(([name,password])=>!name||name.includes(":")||typeof password!=="string"||password.length<16))throw Error("Set PG_STAFF_ACCOUNTS to an object of staff login names and passwords of at least 16 characters.");
 await initialize();
+await transaction(initializePrint);
 const staffPage=readFileSync(dir+"/staff.html","utf8");
 const customerGangPage=readFileSync(dir+"/customer-gang.html","utf8");
 const customerGangStaffPage=readFileSync(dir+"/customer-gang-staff.html","utf8");
@@ -85,6 +87,7 @@ async function save(job){
   const existing=(await client.query("SELECT code,number,data FROM jobs WHERE id=$1",[job.id])).rows[0];
   if(existing&&job.number!==existing.number)throw Object.assign(Error("Cannot change a saved job number"),{status:400});
   const prior=existing?JSON.parse(existing.data):null;
+  if(existing&&(await client.query("SELECT id FROM self_print_orders WHERE id=$1",[job.id])).rowCount)throw Object.assign(Error("Manage this self-service job from Self-service printing, not the general jobs editor."),{status:409});
   job.branch=jobBranch(job.branch,prior?.branch);
   job=calculateJobPrice(job,prior);
   const code=existing?.code||await issueOrderCode(client);
@@ -95,9 +98,11 @@ async function save(job){
   return full;
  });
 }
+const selfPrint=createSelfPrintHandler({dir,origin,reply,requireStaff,body,rate});
 const server=createServer(async(req,res)=>{
  try{
   const url=new URL(req.url,origin),method=req.method;
+  if(await selfPrint(req,res,url))return;
   if(url.pathname==="/"&&method==="GET"){reply(res,302,"","text/plain",{"Location":"/track"});return}
   if(url.pathname==="/track"&&method==="GET"){reply(res,200,trackPage,"text/html; charset=utf-8");return}
   if(url.pathname==="/api/track"&&method==="POST"){
@@ -232,8 +237,8 @@ const server=createServer(async(req,res)=>{
     if(url.pathname==="/staff/displays"){reply(res,200,displayPage,"text/html; charset=utf-8");return}
     if(url.pathname==="/staff/display-core.mjs"){reply(res,200,displayCore,"text/javascript; charset=utf-8");return}
     const branch=url.searchParams.get("branch"),mode=url.searchParams.get("mode");
-    if(!validBranch(branch)||!["staff","collection"].includes(mode)){reply(res,400,{error:"Choose a valid branch and screen"});return}
-    const result=await db.query("SELECT data FROM jobs WHERE data::jsonb ->> 'branch'=$1 AND data::jsonb ->> 'status'<>'Collected'",[branch]);
+    if(!["staff","collection"].includes(mode)||(!validBranch(branch)&&!(branch==="all"&&mode==="staff"))){reply(res,400,{error:"Choose a valid branch and screen"});return}
+    const result=branch==="all"?await db.query("SELECT data FROM jobs WHERE data::jsonb ->> 'status'<>'Collected'"):await db.query("SELECT data FROM jobs WHERE data::jsonb ->> 'branch'=$1 AND data::jsonb ->> 'status'<>'Collected'",[branch]);
     const jobs=boardRows(result.rows.map(row=>JSON.parse(row.data)),branch,mode);
     reply(res,200,{branch,mode,jobs,asOf:new Date().toISOString()});return;
   }
@@ -244,7 +249,7 @@ const server=createServer(async(req,res)=>{
     if(url.pathname==="/api/jobs"&&["POST","DELETE"].includes(method)){
       if(req.headers.origin!==origin.origin){reply(res,403,{error:"Request must come from the staff workspace."});return}
       if(method==="POST"){reply(res,200,await save(checkedJob(await body(req))));return}
-      await transaction(async client=>{await client.query("SELECT pg_advisory_xact_lock(913562001)");await client.query("DELETE FROM jobs WHERE id=$1",[url.searchParams.get("id")||""]);});reply(res,200,{ok:true});return;
+      await transaction(async client=>{await client.query("SELECT pg_advisory_xact_lock(913562001)");if((await client.query("SELECT id FROM self_print_orders WHERE id=$1",[url.searchParams.get("id")||""])).rowCount)throw Object.assign(Error("Self-service jobs are retained for auditing."),{status:409});await client.query("DELETE FROM jobs WHERE id=$1",[url.searchParams.get("id")||""]);});reply(res,200,{ok:true});return;
     }
     reply(res,405,{error:"Method not allowed"});return;
   }

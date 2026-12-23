@@ -1,0 +1,16 @@
+import assert from 'node:assert/strict';
+import {ppmCoverage,tierFor} from './colour-coverage.mjs';
+import {calculatePrintPrice,cleanPrintPrices} from './self-print.mjs';
+const ppm=(pix,w=1,h=1)=>Buffer.concat([Buffer.from('P6\n'+w+' '+h+'\n255\n'),Buffer.from(pix)]);
+assert.equal(ppmCoverage(ppm([10,10,10])),0);
+assert.equal(ppmCoverage(ppm([10,11,14])),0);
+assert.equal(ppmCoverage(ppm([255,0,0,255,255,255],2,1)),5000);
+assert.equal(ppmCoverage(ppm([10,255,10])),10000);
+assert.throws(()=>ppmCoverage(ppm([1,2])));
+assert.deepEqual([0,1,1000,1001,2500,2501,5000,5001,7500,7501,10000].map(tierFor),['bw','c10','c10','c25','c25','c50','c50','c75','c75','c100','c100']);
+const p=cleanPrintPrices({A4_bw:100,A4_colour:500,A3_bw:200,A3_colour:1000});
+const o={size:'A4',colour:'colour',copies:2,duplex:true};
+assert.equal(calculatePrintPrice(p,o,3,[0,1500,9000]).total,2200);
+assert.throws(()=>calculatePrintPrice({...p,A4_c25:0},o,3,[0,1500,9000]));
+assert.throws(()=>calculatePrintPrice(p,o,3,[0,1500]));
+console.log('PASS: pixel parser, coverage band edges, legacy rates, disabled tier and validation.');

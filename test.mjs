@@ -10,7 +10,7 @@ await verification.connect();
 try{assert.equal((await verification.query("SELECT to_regclass('jobs') AS jobs, to_regclass('issued_order_codes') AS codes")).rows[0].jobs,null,'Database must be empty');assert.equal((await verification.query("SELECT to_regclass('issued_order_codes') AS codes")).rows[0].codes,null,'Database must be empty');}finally{await verification.end()}
 const port=18765,origin='http://localhost:'+port;
 const creds='Basic '+Buffer.from('owner:test-password-long-enough').toString('base64');
-const child=spawn(process.execPath,[join(dir,'server.mjs')],{env:{...process.env,PORT:String(port),HOST:'127.0.0.1',PUBLIC_ORIGIN:origin,DATABASE_URL:process.env.TEST_DATABASE_URL,PG_STAFF_ACCOUNTS:JSON.stringify({'owner':'test-password-long-enough'})},stdio:['ignore','pipe','pipe']});
+const child=spawn(process.execPath,[join(dir,'server.mjs')],{env:{...process.env,PORT:String(port),HOST:'127.0.0.1',PUBLIC_ORIGIN:origin,DATABASE_URL:process.env.TEST_DATABASE_URL,PG_STAFF_ACCOUNTS:JSON.stringify({'owner':'test-password-long-enough'}),PG_PRINT_MANAGER_KEY:"test-only-manager-key-123456789",PG_PRINT_AGENT_TOKENS:JSON.stringify({main:'local-test-printer-token-123456789012345'})},stdio:['ignore','pipe','pipe']});
 try{
  await new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(Error('Startup timeout')),5000);child.stdout.on('data',data=>{if(data.toString().includes('Printginix running')){clearTimeout(timer);resolve()}});child.on('error',reject);child.on('exit',()=>reject(Error('Server exited')));child.stderr.on('data',data=>process.stderr.write(data))});
  const url='http://127.0.0.1:'+port;
@@ -34,6 +34,9 @@ try{
  assert.deepEqual(await board('printginixezakeni','collection'),[]);
  const staffBoard=await board('printrunnersa','staff');assert.equal(staffBoard[0].priority,'Urgent');assert.equal(staffBoard[0].assigned,'Private Staff');assert.ok(!('customer'in staffBoard[0])&&!('paid'in staffBoard[0]));
  assert.equal((await req('/api/displays?branch=unknown&mode=collection',{headers:staffHeaders})).status,400);
+ assert.equal((await req('/api/displays?branch=all&mode=collection',{headers:staffHeaders})).status,400);
+ assert.equal((await board('all','staff'))[0].branch,'PrintrunnerSA');
+ assert.deepEqual(await board('main','collection'),[]);
 
  assert.match(saved.trackingCode,/^[A-Z]\d{5}$/);
  assert.equal(saved.number,saved.trackingCode);
@@ -116,10 +119,62 @@ try{
  assert.equal((await req('/api/jobs?id=demo-id',{method:'DELETE',headers:staffHeaders})).status,200);
  assert.equal((await tracking(saved.trackingCode)).status,404);
  assert.equal((await req(placementPath,{headers:staffHeaders})).status,404);
- const next=await save({...job,id:'demo-3',number:''});
+ const next=await save({...job,branch:'main',id:'demo-3',number:''});
+ assert.deepEqual(await board('main','collection'),[{number:next.number,status:'In progress'}]);
+ assert.equal((await board('all','staff')).length,2);
  assert.notEqual(next.trackingCode,saved.trackingCode);
  assert.equal((await tracking('00000')).status,404);
  assert.equal((await tracking('00000')).status,404);
  assert.equal((await tracking('00000')).status,429);
+
+ // Self-service order with a one-page valid PDF, server-calculated charge and private queue.
+ const publicHeaders={Origin:origin,'Content-Type':'application/json'};
+ const staffPrint='/api/staff/self-print?branch=main',agentHeaders={Authorization:'Bearer local-test-printer-token-123456789012345','Content-Type':'application/json'};
+ const post=(path,value,headers=staffHeaders)=>req(path,{method:'POST',headers,body:JSON.stringify(value)});
+ assert.equal((await req('/print?branch=main')).status,200);
+ assert.equal((await req('/print-qr/main.svg')).status,200);
+ assert.equal((await req('/staff/self-print')).status,401);
+ assert.equal((await req(staffPrint)).status,401);
+ assert.equal((await post(staffPrint,{action:'prices',prices:{A4_bw:100,A4_colour:500,A3_bw:200,A3_colour:1000}})).status,200);
+ let raw='%PDF-1.4\n',offsets=[0];const objects=['<< /Type /Catalog /Pages 2 0 R >>','<< /Type /Pages /Kids [3 0 R] /Count 1 >>','<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R >>','<< /Length 0 >>\nstream\n\nendstream'];
+ for(let i=0;i<objects.length;i++){offsets.push(Buffer.byteLength(raw));raw+=(i+1)+' 0 obj\n'+objects[i]+'\nendobj\n'}
+ let xref=Buffer.byteLength(raw);raw+='xref\n0 5\n0000000000 65535 f \n'+offsets.slice(1).map(n=>String(n).padStart(10,'0')+' 00000 n \n').join('')+'trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n'+xref+'\n%%EOF\n';
+ const payload={document:Buffer.from(raw).toString('base64'),filename:'test.pdf',name:'Test customer',phone:'0000000000',size:'A4',colour:'bw',copies:2,duplex:false,consent:true};
+ const upload=await post('/api/self-print/submit?branch=main',payload,publicHeaders);assert.equal(upload.status,201,await upload.clone().text());
+ const out=await upload.json();assert.equal(out.total,200);assert.equal(out.pages,1);assert.equal(out.sheets,2);
+ const data=await (await req(staffPrint,{headers:staffHeaders})).json(),order=data.rows.find(x=>x.number===out.code);assert.ok(order);
+ const file='/api/staff/self-print/file?branch=main&id='+order.id;assert.equal((await req(file,{headers:staffHeaders})).status,404);
+ const claim='/api/print-agent/claim?branch=main';
+ assert.equal((await post(claim,{printer:'Test printer',size:'A4'},agentHeaders)).status,200);
+ assert.equal(await (await post(claim,{printer:'Test printer',size:'A4'},agentHeaders)).json(),null);
+ assert.equal((await post(staffPrint,{action:'verify',id:order.id,ref:'receipt test'})).status,200);
+ assert.equal((await post('/api/print-agent/claim?branch=printrunnersa',{printer:'Other',size:'A4'},agentHeaders)).status,401);
+ const got=await (await post(claim,{printer:'Test printer',size:'A4'},agentHeaders)).json();assert.equal(got.id,order.id);
+ const claimHeaders={...agentHeaders,'x-print-claim':got.claim};
+ const doc='/api/print-agent/file?branch=main&id='+order.id;
+ assert.equal((await req(doc,{headers:agentHeaders})).status,404);
+ assert.equal((await req(doc,{headers:claimHeaders})).status,200);
+ assert.equal((await post('/api/print-agent/result?branch=main&id='+order.id,{state:'printed'},claimHeaders)).status,200);
+ assert.equal((await post(staffPrint,{action:'manualPrinted',id:order.id})).status,200);
+ assert.equal((await post(staffPrint,{action:'collect',id:order.id})).status,200);
+ assert.equal((await post('/api/jobs',{...job,id:order.id,number:out.code})).status,409);
+ // Mixed PDF with one grayscale, one 20% colour, and one full colour page.
+ const tierRates={A4_bw:100,A4_c10:200,A4_c25:300,A4_c50:500,A4_c75:700,A4_c100:1000,A3_bw:200,A3_c10:400,A3_c25:600,A3_c50:1000,A3_c75:1400,A3_c100:2000};
+ assert.equal((await post(staffPrint,{action:'prices',prices:tierRates})).status,200);
+ const streams=['0 0 0 rg 0 0 50 100 re f','1 0 0 rg 0 0 20 100 re f','1 0 0 rg 0 0 100 100 re f'];
+ const obs=['<< /Type /Catalog /Pages 2 0 R >>','<< /Type /Pages /Kids [3 0 R 5 0 R 7 0 R] /Count 3 >>'];
+ for(let i=0;i<3;i++){obs.push('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents '+(4+i*2)+' 0 R >>','<< /Length '+Buffer.byteLength(streams[i])+' >>\nstream\n'+streams[i]+'\nendstream')}
+ let pdf='%PDF-1.4\n',off=[0];for(let i=0;i<obs.length;i++){off.push(Buffer.byteLength(pdf));pdf+=(i+1)+' 0 obj\n'+obs[i]+'\nendobj\n'}
+ let xr=Buffer.byteLength(pdf);pdf+='xref\n0 '+off.length+'\n0000000000 65535 f \n'+off.slice(1).map(n=>String(n).padStart(10,'0')+' 00000 n \n').join('')+'trailer\n<< /Size '+off.length+' /Root 1 0 R >>\nstartxref\n'+xr+'\n%%EOF\n';
+ const mixed=await post('/api/self-print/submit?branch=main',{...payload,document:Buffer.from(pdf).toString('base64'),colour:'colour',size:'A3',copies:2,duplex:true},publicHeaders);assert.equal(mixed.status,201,await mixed.clone().text());
+ const mix=await mixed.json();assert.equal(mix.total,5600);assert.equal(mix.sheets,4);assert.deepEqual(mix.breakdown.map(x=>x.tier),['bw','c25','c100']);assert.ok(mix.breakdown[1].coverageBp>1900&&mix.breakdown[1].coverageBp<2100);
+ const mOrder=(await (await req(staffPrint,{headers:staffHeaders})).json()).rows.find(x=>x.number===mix.code);
+ assert.equal((await post(staffPrint,{action:'override',id:mOrder.id,cents:5000,reason:'Test discount',key:'incorrect'})).status,403);
+ assert.equal((await post(staffPrint,{action:'override',id:mOrder.id,cents:5000,reason:'Test discount',key:'test-only-manager-key-123456789'})).status,200);
+ const changed=(await (await req(staffPrint,{headers:staffHeaders})).json()).rows.find(x=>x.id===mOrder.id);assert.equal(changed.cents,5000);assert.equal(JSON.parse(changed.opts).overrides[0].previous,5600);
+ assert.equal((await post(staffPrint,{action:'verify',id:mOrder.id,ref:'Paid test'})).status,200);
+ assert.equal((await post(staffPrint,{action:'override',id:mOrder.id,cents:4000,reason:'Forbidden change',key:'test-only-manager-key-123456789'})).status,400);
+ console.log('PASS: real mixed PDF coverage, A3 tier rates, copies, duplex, authorized override, payment lock.');
+ console.log('PASS: branch QR, server PDF count, price, unpaid lock, claim isolation, spool confirmation and collection.');
  console.log('PASS: private staff access, mutation protection, unique tracking codes, status-only public tracking, private payments, live status change, deletion.');
 }finally{child.kill();await new Promise(resolve=>child.on('exit',resolve));}
